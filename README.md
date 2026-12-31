@@ -1,4 +1,7 @@
 # WAXI
+
+**Disable Wuber on the character using WAXI.** Leave WAXI enabled, then type /reload to reload the UI. Other players can keep using Wuber.
+
 WAXI – Immersive Wuber Alternative for WoW Forever. Compare fares, book a Warlock and manage your summoning crew.
 
 ## Two-way Wuber compatibility
