@@ -1,0 +1,76 @@
+name: WAXI to Wago
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/wago.yml]
+permissions:
+  contents: read
+concurrency:
+  group: wago-${{ github.event.release.id || github.run_id }}
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: github.repository == 'foggeraddons-source/WAXI'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      # Manual runs and workflow edits validate the existing Alpha 7 without posting.
+      - name: Verify published ZIP and prepare metadata
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, urllib.request, zipfile
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+          live = os.environ['GITHUB_EVENT_NAME'] == 'release'
+          if live:
+              release = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['release']
+              require(os.environ['GITHUB_RUN_ATTEMPT'] == '1', 'Check Wago before any manual recovery. Automatic retries disabled.')
+              require(release['tag_name'] != 'v0.2.0-alpha7', 'Alpha 7 is already on Wago')
+          else:
+              with urllib.request.urlopen('https://api.github.com/repos/foggeraddons-source/WAXI/releases/tags/v0.2.0-alpha7', timeout=30) as response:
+                  release = json.load(response)
+          tag = release['tag_name']
+          match = re.fullmatch(r'v(\d+\.\d+\.\d+(?:-(alpha|beta)\d+[a-z]?)?)', tag)
+          require(match and not release['draft'], 'Expected a published vX.Y.Z, -alphaN or -betaN release')
+          version, channel = match.groups()
+          require(bool(channel) == release['prerelease'], 'Tag and GitHub pre-release flag disagree')
+          name = f'WAXI-{version}.zip'
+          assets = [a for a in release['assets'] if a['name'] == name and a['state'] == 'uploaded']
+          require(len(assets) == 1, 'Expected exactly one ' + name)
+          asset = assets[0]
+          require(0 < asset['size'] <= 100_000_000, 'Unexpected asset size')
+          url = f'https://github.com/foggeraddons-source/WAXI/releases/download/{tag}/{name}'
+          with urllib.request.urlopen(url, timeout=90) as response:
+              data = response.read(asset['size'] + 1)
+          digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+          require(len(data) == asset['size'] and digest == asset.get('digest'), 'GitHub digest mismatch')
+          pathlib.Path(name).write_bytes(data)
+          with zipfile.ZipFile(name) as z:
+              require(all(n.startswith('WAXI/') and '..' not in n.split('/') and '\\' not in n for n in z.namelist()), 'Invalid addon layout')
+              require(sum(i.file_size for i in z.infolist()) < 500_000_000 and z.testzip() is None, 'Invalid ZIP')
+              toc = z.read('WAXI/WAXI.toc').decode('utf-8-sig').splitlines()
+              require('## Version: ' + version in toc, 'TOC version mismatch')
+              require('## Interface: 16001' in toc, 'Review WoW Forever patch mapping before publishing')
+          meta = dict(label='WAXI ' + version, stability=channel or 'stable', supported_forever_patches=['1.60.1'], changelog=release.get('body') or release['html_url'])
+          pathlib.Path('metadata.json').write_text(json.dumps(meta))
+          pathlib.Path('asset-name').write_text(name)
+          print(name, digest, meta['stability'], 'publish' if live else 'dry run only')
+          PY
+      - name: Upload once to Wago project QKyBO5G7
+        if: github.event_name == 'release'
+        env:
+          WAGO_API_TOKEN: ${{ secrets.WAGO_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${WAGO_API_TOKEN:?Set the WAGO_API_TOKEN repository secret first}"
+          status=$(curl --silent --show-error --max-time 180 --retry 0 \
+            -H "Authorization: Bearer $WAGO_API_TOKEN" -H 'Accept: application/json' \
+            -F 'metadata=<metadata.json' -F "file=@$(cat asset-name);type=application/zip" \
+            --output /dev/null --write-out '%{http_code}' \
+            https://addons.wago.io/api/projects/QKyBO5G7/version)
+          echo "Wago HTTP $status"
+          [[ $status == 2?? ]] || { echo 'Check Wago before manual recovery.'; exit 1; }
